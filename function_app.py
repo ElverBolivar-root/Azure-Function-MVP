@@ -176,7 +176,7 @@ def _simulate_query_results_from_dax(query_text):
 
 def _extract_real_data_from_query_result(query_results):
     """
-    Extrae datos reales de la respuesta de la query DAX
+    Extrae datos reales de la respuesta de la query DAX - DINÁMICO
     """
     if not query_results or "tables" not in query_results:
         logger.warning("No hay datos en la respuesta de la query")
@@ -186,16 +186,25 @@ def _extract_real_data_from_query_result(query_results):
     rows = table.get("rows", [])
     
     logger.info(f"Extrayendo {len(rows)} filas de datos reales")
+    logger.info(f"Estructura de la primera fila: {rows[0] if rows else 'Sin filas'}")
     
     formatted_rows = []
-    for row in rows:
-        if len(row) >= 2:
-            formatted_rows.append({
-                "Country": str(row[0]) if row[0] else "Unknown",
-                "TotalSales": float(row[1]) if row[1] else 0.0,
-                "TotalQuantity": int(row[2]) if len(row) > 2 and row[2] else 0,
-                "UniqueCustomers": int(row[3]) if len(row) > 3 and row[3] else 0
-            })
+    for i, row in enumerate(rows):
+        # Crear objeto dinámico basado en el número de columnas
+        formatted_row = {}
+        
+        if isinstance(row, list):
+            for col_idx, value in enumerate(row):
+                col_name = f"Column_{col_idx}"
+                formatted_row[col_name] = value if value is not None else ""
+        else:
+            logger.warning(f"Fila {i} no es una lista: {type(row)}")
+            continue
+            
+        formatted_rows.append(formatted_row)
+    
+    logger.info(f"Datos extraídos exitosamente: {len(formatted_rows)} filas")
+    logger.info(f"Ejemplo de fila extraída: {formatted_rows[0] if formatted_rows else 'Sin datos'}")
     
     return {"rows": formatted_rows}
 
@@ -206,17 +215,20 @@ def _create_compatible_dataset_from_query(sess, headers, workspace_id, query_tex
     logger.info(f"Creando dataset compatible: {dataset_name}")
     
     # Ejecutar query contra modelo existente
+    print(f"________________    # Ejecutar query contra modelo existente")
+
     query_result = _execute_query_on_fabric_model(
         sess, headers, workspace_id, source_dataset_id, query_text
     )
     
     # Extraer o simular datos según el resultado
+    data = {}
     if query_result["success"] and query_result.get("queryResults"):
         data = _extract_real_data_from_query_result(query_result["queryResults"])
-        logger.info("Usando datos reales de la query")
-    else:
-        data = _simulate_query_results_from_dax(query_text)
-        logger.info("Usando datos simulados (fallback)")
+        print("Usando datos reales de la query")
+    # else:
+    #     data = _simulate_query_results_from_dax(query_text)
+    #     print("Usando datos simulados (fallback)")
     
     if not data["rows"]:
         raise RuntimeError("No se pueden crear datasets vacíos")
@@ -253,13 +265,14 @@ def _create_compatible_dataset_from_query(sess, headers, workspace_id, query_tex
     # Insertar datos en cada tabla
     for i, row in enumerate(data["rows"]):
         # dim_customer
-        customer_data = [{"country": row.get("Country", "Unknown"), "customer_key": i+1}]
+        country_value = row.get("Column_0", "Unknown")
+        customer_data = [{"country": str(country_value), "customer_key": i+1}]
         customer_url = f"{PBI_API}/groups/{workspace_id}/datasets/{dataset_id}/tables/dim_customer/rows"
         _post_json(sess, customer_url, headers, {"rows": customer_data})
         
         # fact_sales  
-        total_sales = float(row.get("TotalSales", 0))
-        total_quantity = max(row.get("TotalQuantity", 1), 1)
+        total_sales = float(row.get("Column_1", 0))
+        total_quantity = max(row.get("Column_1", 1), 1)
         unit_price = total_sales / total_quantity
         
         sales_data = [{
@@ -270,13 +283,33 @@ def _create_compatible_dataset_from_query(sess, headers, workspace_id, query_tex
         sales_url = f"{PBI_API}/groups/{workspace_id}/datasets/{dataset_id}/tables/fact_sales/rows"
         _post_json(sess, sales_url, headers, {"rows": sales_data})
     
-    logger.info(f"Dataset poblado con {len(data['rows'])} registros")
+    print(f"Dataset poblado con {len(data['rows'])} registros")
+    # Extraer o simular datos según el resultado
+    # if query_result["success"] and query_result.get("queryResults"):
+    #     data = _extract_real_data_from_query_result(query_result["queryResults"])
+    #     print("Usando datos reales de la query")
+    # else:
+    #     print(f"Error en query: {query_result.get('error', 'Sin error específico')}")
+    #     raise RuntimeError("No se pudieron obtener datos reales de la query DAX")
     return dataset_id
+
 
 # ----------------- Rutas -----------------
 @app.route(route="ping", methods=["GET"])
 def ping(req: func.HttpRequest) -> func.HttpResponse:
+    print("Algo")
     return func.HttpResponse("pong", mimetype="text/plain", status_code=200)
+
+log_file = os.path.join(os.getcwd(), "function.log")
+logging.basicConfig(
+    level=logging.DEBUG,               # nivel mínimo de log
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(log_file, mode="a", encoding="utf-8"),
+        logging.StreamHandler()        # sigue mostrando en consola
+    ]
+)
+
 
 @app.route(route="execute-query", methods=["POST"])
 def execute_query(req: func.HttpRequest) -> func.HttpResponse:
@@ -291,9 +324,10 @@ def execute_query(req: func.HttpRequest) -> func.HttpResponse:
       "workspaceId": "guid"
     }
     """
+    print(f"Procesando _______________________________FAbric")
     try:
         payload = req.get_json()
-        logger.info(f"Request payload: {json.dumps(payload, indent=2, ensure_ascii=False)}")
+        print(f"Request payload: {json.dumps(payload, indent=2, ensure_ascii=False)}")
     except ValueError:
         payload = {}
 
@@ -317,7 +351,7 @@ def execute_query(req: func.HttpRequest) -> func.HttpResponse:
             return func.HttpResponse(json.dumps({"ok": False, "error": "Falta workspaceId"}),
                                      mimetype="application/json", status_code=400)
 
-        logger.info(f"Procesando query del Data Agent de Fabric")
+        print(f"Procesando query del Data Agent de Fabric")
         logger.info(f"Pregunta original: {user_question}")
         logger.info(f"Query DAX: {query_text[:200]}...")
 
@@ -328,12 +362,17 @@ def execute_query(req: func.HttpRequest) -> func.HttpResponse:
 
         # Crear dataset compatible (con fallback incorporado)
         dataset_name = f"Fabric_Compatible_{int(time.time())}"
+        logger.info(f"+++++++++++++++++++++++++++++++++++++++++")
+        logger.info(f"+++++++++++++++++++++++++++++++++++++++++")
+        logger.info(f"+++++++++++++++++++++++++++++++++++++++++")
+        logger.info(f"+++++++++++++++++++++++++++++++++++++++++")
+        logger.info(f"+++++++++++++++++++++++++++++++++++++++++")
         dataset_id = _create_compatible_dataset_from_query(
             sess, headers, workspace_id, query_text, dataset_name, DEFAULT_DATASET_ID
         )
 
-        logger.info(f"Dataset a usar: {dataset_id}")
-
+        print(f"Dataset a usar: {dataset_id}")
+        print("___"*100)
         # Resto del flujo igual que el original
         dashboard_name = payload.get("dashboardName") or f"Fabric_Dashboard_{int(time.time())}"
 
@@ -345,39 +384,46 @@ def execute_query(req: func.HttpRequest) -> func.HttpResponse:
         })
         cloned_report_id = cloned["id"]
         logger.info(f"Report clonado: {cloned_report_id}")
-
-        # 2) Rebind al dataset
-        rebind_url = f"{PBI_API}/groups/{workspace_id}/reports/{cloned_report_id}/Rebind"
-        _post_json(sess, rebind_url, headers, {"datasetId": dataset_id})
-        logger.info("Report rebind exitoso")
-
-        # 3) Resolver páginas del reporte clonado
+        print("Repo clonado"*10)
+        
+         # 3) Resolver páginas del reporte clonado
         pages_resp = _get_json(sess, f"{PBI_API}/groups/{workspace_id}/reports/{cloned_report_id}/pages", headers)
         pages = pages_resp.get("value", [])
         if not pages:
             return func.HttpResponse(json.dumps({"ok": False, "error": "El reporte clonado no tiene páginas visibles."}),
                                      mimetype="application/json", status_code=400)
-
-        # 4) Crear dashboard
+        print ("paso3")
+        
+         # 4) Crear dashboard
         dash_url = f"{PBI_API}/groups/{workspace_id}/dashboards"
         dashboard = _post_json(sess, dash_url, headers, {"name": dashboard_name})
         dashboard_id = dashboard["id"]
         logger.info(f"Dashboard creado: {dashboard_id}")
-
+        print("paso 4")
+        
         # 5) Crear tile con la primera página
         tiles_url = f"{PBI_API}/groups/{workspace_id}/dashboards/{dashboard_id}/tiles"
         tile_body = {
             "reportId": cloned_report_id,
             "datasetId": dataset_id,
-            "reportSection": pages[0]["name"]
+            # "reportSection": pages[0]["name"]
         }
+        # 2) Rebind al dataset
+        rebind_url = f"{PBI_API}/groups/{workspace_id}/reports/{cloned_report_id}/Rebind"
+        _post_json(sess, rebind_url, headers, {"datasetId": dataset_id})
+        logger.info("Report rebind exitoso")
+
+       
+       
+        
         
         try:
             tile = _post_json(sess, tiles_url, headers, tile_body)
+            print("tile", tile)
             created_tiles = [tile.get("id")] if tile.get("id") else []
-            logger.info(f"Tile creado exitosamente: {created_tiles}")
+            print(f"Tile creado exitosamente: {created_tiles}")
         except Exception as tile_error:
-            logger.warning(f"Error creando tile: {str(tile_error)}")
+            print(f"Error creando tile: {str(tile_error)}")
             # Intento alternativo sin datasetId
             try:
                 alt_body = {
@@ -394,6 +440,7 @@ def execute_query(req: func.HttpRequest) -> func.HttpResponse:
         # Respuesta final
         result = {
             "ok": True,
+            "headers" : headers,
             "workspaceId": workspace_id,
             "datasetId": dataset_id,
             "clonedReportId": cloned_report_id,
